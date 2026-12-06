@@ -1,0 +1,4 @@
+main.cpp
+MainWindow.cpp
+SystemOptimizer.cpp
+Generando c¢digo...
