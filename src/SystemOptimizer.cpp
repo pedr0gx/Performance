@@ -11,9 +11,11 @@
 #include <taskschd.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <iomanip>
+#include <map>
 #include <sstream>
 #include <thread>
 #include <vector>
@@ -605,7 +607,7 @@ OptimizeResult ExecuteOptimizeExplorer(bool dryRun, const ProgressCallback& onPr
         if (onProgress) {
             onProgress(baseProg + spanProg, L"Ajustes de rendimiento aplicados (modo prueba).");
         }
-        return {true, L"Modo prueba: optimizaciones de Explorador, Mouse, Red, Memoria y CPU simuladas."};
+        return {true, L"Modo prueba: optimizaciones de Explorador, Cursor, Barra de tareas, Inicio, Carpetas, Red, Memoria y CPU simuladas."};
     }
 
     size_t applied = 0;
@@ -635,11 +637,30 @@ OptimizeResult ExecuteOptimizeExplorer(bool dryRun, const ProgressCallback& onPr
     SetRegSz(HKEY_CURRENT_USER, L"Control Panel\\Desktop", L"AutoEndTasks", L"1", applied, accessDenied);
     SetRegSz(HKEY_CURRENT_USER, L"Control Panel\\Desktop\\WindowMetrics", L"MinAnimate", L"0", applied, accessDenied);
 
+    // 3b. Barra de tareas, Menú Inicio y carga de carpetas más rápidas
+    constexpr wchar_t kExplorerAdv[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced";
+    SetRegDword(HKEY_CURRENT_USER, kExplorerAdv, L"TaskbarAnimations", 0, applied, accessDenied);
+    SetRegDword(HKEY_CURRENT_USER, kExplorerAdv, L"ListviewAlphaSelect", 0, applied, accessDenied);
+    SetRegDword(HKEY_CURRENT_USER, kExplorerAdv, L"ListviewShadow", 0, applied, accessDenied);
+    SetRegDword(HKEY_CURRENT_USER, kExplorerAdv, L"ExtendedUIHoverTime", 1, applied, accessDenied);          // vista previa de la barra de tareas
+    SetRegDword(HKEY_CURRENT_USER, kExplorerAdv, L"ThumbnailLivePreviewHoverTime", 1, applied, accessDenied); // Peek
+    SetRegDword(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Search", L"BingSearchEnabled", 0, applied, accessDenied); // búsqueda del Inicio sin web
+    // Nota: no se restablece "FolderType" (plantilla de vista) de las carpetas,
+    // para no perder cómo el usuario ya las tiene organizadas (iconos, columnas, etc.).
+
+    // Aplica de inmediato (sin reiniciar sesión): cursor, menús y tooltips.
     SystemParametersInfoW(SPI_SETMENUSHOWDELAY, 0, nullptr, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
+    SystemParametersInfoW(SPI_SETMOUSESPEED, 0, reinterpret_cast<PVOID>(static_cast<INT_PTR>(20)), SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
+    int mouseAccel[3] = {1, 2, 2}; // umbral 1, umbral 2, aceleración (igual que los valores del registro)
+    SystemParametersInfoW(SPI_SETMOUSE, 0, mouseAccel, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
+    SystemParametersInfoW(SPI_SETMOUSEHOVERTIME, 100, nullptr, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
 
     if (onProgress) {
         onProgress(baseProg + spanProg * 0.55f, L"Optimizando Red, Memoria, CPU y Servicios...");
     }
+
+    // 3c. NTFS: no escribir la fecha de último acceso en cada lectura (listados de carpetas más rápidos)
+    SetRegDword(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\FileSystem", L"NtfsDisableLastAccessUpdate", 0x80000001, applied, accessDenied);
 
     // 4. Desactivar retraso del inicio
     SetRegDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Serialize", L"StartupDelayInMSec", 0, applied, accessDenied);
@@ -666,6 +687,10 @@ OptimizeResult ExecuteOptimizeExplorer(bool dryRun, const ProgressCallback& onPr
     SetRegDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\MMDevices\\Audio", L"SystemResponsiveness", 1, applied, accessDenied);
     SetRegDword(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\PriorityControl", L"Win32PrioritySeparation", 0x00000028, applied, accessDenied);
 
+    // Avisa a Windows para que relea los ajustes sin esperar al próximo inicio de sesión.
+    DWORD_PTR broadcastResult = 0;
+    SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, 0, SMTO_ABORTIFHUNG | SMTO_NORMAL, 500, &broadcastResult);
+
     if (onProgress) {
         onProgress(baseProg + spanProg, L"Optimizaciones avanzadas aplicadas.");
     }
@@ -678,7 +703,330 @@ OptimizeResult ExecuteOptimizeExplorer(bool dryRun, const ProgressCallback& onPr
     return {applied > 0, msg};
 }
 
+// ---------------------------------------------------------------------------
+// Cerrar programas abiertos que no sean de Windows
+// ---------------------------------------------------------------------------
+
+struct CloseCandidate {
+    HWND hwnd;
+    DWORD pid;
+};
+
+BOOL CALLBACK CollectTopLevelWindows(HWND hwnd, LPARAM lParam) {
+    auto* list = reinterpret_cast<std::vector<CloseCandidate>*>(lParam);
+    if (!IsWindowVisible(hwnd)) return TRUE;
+    if (GetWindow(hwnd, GW_OWNER) != nullptr) return TRUE; // diálogos hijos: se cierran con su ventana principal
+    const LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if ((ex & WS_EX_TOOLWINDOW) && !(ex & WS_EX_APPWINDOW)) return TRUE;
+    if (GetWindowTextLengthW(hwnd) == 0) return TRUE;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != 0) {
+        list->push_back({hwnd, pid});
+    }
+    return TRUE;
+}
+
+std::wstring GetProcessImagePath(DWORD pid) {
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return {};
+    wchar_t buf[MAX_PATH * 2]{};
+    DWORD size = static_cast<DWORD>(std::size(buf));
+    std::wstring result;
+    if (QueryFullProcessImageNameW(h, 0, buf, &size)) {
+        result.assign(buf, size);
+    }
+    CloseHandle(h);
+    return result;
+}
+
+bool PathIsUnder(const std::wstring& path, const std::wstring& dir) {
+    if (dir.empty() || path.size() <= dir.size()) return false;
+    if (_wcsnicmp(path.c_str(), dir.c_str(), dir.size()) != 0) return false;
+    return path[dir.size()] == L'\\';
+}
+
+std::wstring ExpandEnv(const wchar_t* name) {
+    wchar_t buf[MAX_PATH]{};
+    const DWORD n = GetEnvironmentVariableW(name, buf, static_cast<DWORD>(std::size(buf)));
+    if (n == 0 || n >= std::size(buf)) return {};
+    return std::wstring(buf, n);
+}
+
+// "Nativo de Windows": carpeta de Windows, carpetas "Windows *" de Archivos de programa
+// (Defender, Media Player, Windows NT...) y apps integradas de Microsoft Store
+// (Bloc de notas, Paint, Calculadora, Fotos, Terminal...).
+bool IsNativeWindowsProcess(const std::wstring& path) {
+    wchar_t winDir[MAX_PATH]{};
+    if (GetWindowsDirectoryW(winDir, static_cast<UINT>(std::size(winDir))) != 0 && PathIsUnder(path, winDir)) {
+        return true;
+    }
+
+    const std::wstring roots[] = {ExpandEnv(L"ProgramFiles"), ExpandEnv(L"ProgramFiles(x86)"), ExpandEnv(L"ProgramW6432")};
+    for (const std::wstring& root : roots) {
+        if (!PathIsUnder(path, root)) continue;
+        const std::wstring rest = path.substr(root.size() + 1);
+        if (_wcsnicmp(rest.c_str(), L"Windows", 7) == 0) {
+            // "Windows Defender", "Windows NT", "Windows Media Player"... (y la propia carpeta WindowsApps se evalúa abajo)
+            if (_wcsnicmp(rest.c_str(), L"WindowsApps\\", 12) != 0) return true;
+            const std::wstring pkg = rest.substr(12);
+            return _wcsnicmp(pkg.c_str(), L"Microsoft.Windows", 17) == 0 ||
+                   _wcsnicmp(pkg.c_str(), L"Microsoft.Paint", 15) == 0 ||
+                   _wcsnicmp(pkg.c_str(), L"Microsoft.ScreenSketch", 22) == 0;
+        }
+    }
+    return false;
+}
+
+OptimizeResult ExecuteCloseApps(bool dryRun, const ProgressCallback& onProgress, float baseProg, float spanProg) {
+    if (onProgress) {
+        onProgress(baseProg + spanProg * 0.10f, L"Buscando programas abiertos...");
+    }
+
+    std::vector<CloseCandidate> windows;
+    EnumWindows(CollectTopLevelWindows, reinterpret_cast<LPARAM>(&windows));
+
+    const DWORD selfPid = GetCurrentProcessId();
+    DWORD selfSession = 0;
+    ProcessIdToSessionId(selfPid, &selfSession);
+
+    std::map<DWORD, std::vector<HWND>> targets; // pid -> ventanas principales
+    for (const CloseCandidate& c : windows) {
+        if (c.pid == selfPid) continue;
+        DWORD session = 0;
+        if (!ProcessIdToSessionId(c.pid, &session) || session != selfSession) continue;
+        const std::wstring path = GetProcessImagePath(c.pid);
+        if (path.empty()) continue;                 // no se puede identificar: no se toca
+        if (IsNativeWindowsProcess(path)) continue; // apps de Windows: se respetan
+        targets[c.pid].push_back(c.hwnd);
+    }
+
+    if (targets.empty()) {
+        if (onProgress) onProgress(baseProg + spanProg, L"No hay programas que cerrar.");
+        return {true, L"No hay programas abiertos que cerrar (solo quedan apps de Windows)."};
+    }
+
+    const size_t total = targets.size();
+    if (dryRun) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        if (onProgress) onProgress(baseProg + spanProg, L"Programas cerrados (modo prueba).");
+        return {true, L"Modo prueba: se cerrarían " + std::to_wstring(total) + L" programa(s)."};
+    }
+
+    if (onProgress) {
+        onProgress(baseProg + spanProg * 0.30f, L"Cerrando " + std::to_wstring(total) + L" programa(s)...");
+    }
+
+    // Cierre cortés (WM_CLOSE): si hay cambios sin guardar el programa preguntará; nunca se fuerza.
+    for (const auto& [pid, hwnds] : targets) {
+        for (HWND hwnd : hwnds) {
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        }
+    }
+
+    auto stillOpen = [&](const std::vector<HWND>& hwnds) {
+        for (HWND hwnd : hwnds) {
+            if (IsWindow(hwnd) && IsWindowVisible(hwnd)) return true;
+        }
+        return false;
+    };
+
+    size_t remaining = total;
+    for (int waited = 0; waited < 40; ++waited) { // hasta ~8 s
+        remaining = 0;
+        for (const auto& [pid, hwnds] : targets) {
+            if (stillOpen(hwnds)) ++remaining;
+        }
+        if (onProgress) {
+            const float done = static_cast<float>(total - remaining) / static_cast<float>(total);
+            onProgress(baseProg + spanProg * (0.30f + 0.65f * done), L"Cerrando programas... (" + std::to_wstring(total - remaining) + L"/" + std::to_wstring(total) + L")");
+        }
+        if (remaining == 0) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
+
+    const size_t closed = total - remaining;
+    if (onProgress) onProgress(baseProg + spanProg, L"Cierre de programas finalizado.");
+
+    std::wstring msg = L"Se cerraron " + std::to_wstring(closed) + L" programa(s)";
+    if (remaining > 0) {
+        msg += L"; " + std::to_wstring(remaining) + L" siguen abiertos (probablemente piden guardar cambios)";
+    }
+    msg += L".";
+    return {closed > 0, msg};
+}
+
+// ---------------------------------------------------------------------------
+// Liberar espacio en disco (unidad elegida)
+// ---------------------------------------------------------------------------
+
+std::wstring GetSystemDriveRoot() {
+    wchar_t winDir[MAX_PATH]{};
+    if (GetWindowsDirectoryW(winDir, static_cast<UINT>(std::size(winDir))) == 0) {
+        return L"C:\\";
+    }
+    std::wstring root(winDir, 2); // "C:"
+    root += L'\\';
+    return root;
+}
+
+// Ejecuta un comando oculto (sin ventana) y espera a que termine. Se usa para
+// takeown/icacls, que necesitan privilegios de administrador (ya garantizados).
+bool RunHiddenCommandAndWait(const std::wstring& commandLine, DWORD timeoutMs) {
+    std::wstring mutableCmd = commandLine; // CreateProcessW puede modificar el buffer
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi{};
+
+    if (!CreateProcessW(
+            nullptr, mutableCmd.data(), nullptr, nullptr, FALSE,
+            CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        return false;
+    }
+    WaitForSingleObject(pi.hProcess, timeoutMs);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+
+// Windows.old suele tener archivos propiedad de TrustedInstaller con el permiso
+// de Administradores denegado. takeown + icacls traspasa la propiedad antes de borrar.
+void TakeOwnershipRecursive(const std::wstring& path) {
+    std::wstring takeownCmd = L"cmd.exe /c takeown /F \"" + path + L"\" /R /D Y";
+    RunHiddenCommandAndWait(takeownCmd, 60000);
+    // S-1-5-32-544 = grupo Administradores (válido en cualquier idioma de Windows).
+    std::wstring icaclsCmd = L"cmd.exe /c icacls \"" + path + L"\" /grant *S-1-5-32-544:F /T /C /Q";
+    RunHiddenCommandAndWait(icaclsCmd, 60000);
+}
+
+// Elimina el contenido de una carpeta (no la carpeta en sí). Reintenta una vez
+// tomando posesión si hay acceso denegado (caso típico de Windows.old).
+uint64_t RemoveDirectoryTree(const fs::path& dir, bool allowTakeOwnership, bool& outAccessDenied) {
+    std::error_code ec;
+    if (!fs::exists(dir, ec)) return 0;
+
+    uint64_t removedBytes = 0;
+    bool deniedOnce = false;
+
+    auto tryRemoveAll = [&](bool& denied) {
+        denied = false;
+        uint64_t bytes = 0;
+        std::error_code walkEc;
+        for (fs::recursive_directory_iterator it(dir, fs::directory_options::skip_permission_denied, walkEc);
+             it != fs::recursive_directory_iterator(); it.increment(walkEc)) {
+            if (walkEc) { walkEc.clear(); continue; }
+            std::error_code szEc;
+            if (it->is_regular_file(szEc)) bytes += it->file_size(szEc);
+        }
+        std::error_code rmEc;
+        fs::remove_all(dir, rmEc);
+        if (rmEc && (rmEc.value() == ERROR_ACCESS_DENIED || rmEc.value() == ERROR_SHARING_VIOLATION)) {
+            denied = true;
+        }
+        return bytes;
+    };
+
+    removedBytes = tryRemoveAll(deniedOnce);
+    if (deniedOnce && fs::exists(dir, ec)) {
+        if (allowTakeOwnership) {
+            TakeOwnershipRecursive(dir.wstring());
+            bool deniedAgain = false;
+            removedBytes = tryRemoveAll(deniedAgain);
+            outAccessDenied = outAccessDenied || deniedAgain;
+        } else {
+            outAccessDenied = true;
+        }
+    }
+    return removedBytes;
+}
+
+OptimizeResult ExecuteDiskCleanup(wchar_t driveLetter, bool dryRun, const ProgressCallback& onProgress, float baseProg, float spanProg) {
+    const std::wstring root = std::wstring(1, towupper(driveLetter)) + L":\\";
+
+    if (onProgress) {
+        onProgress(baseProg + spanProg * 0.08f, L"Analizando unidad " + root + L"...");
+    }
+
+    if (dryRun) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(350));
+        if (onProgress) {
+            onProgress(baseProg + spanProg, L"Espacio en disco liberado (modo prueba).");
+        }
+        return {true, L"Modo prueba: limpieza de Papelera, temporales y Windows.old simulada en " + root};
+    }
+
+    const std::wstring systemRoot = GetSystemDriveRoot();
+    const bool isSystemDrive = (_wcsicmp(root.c_str(), systemRoot.c_str()) == 0);
+
+    uint64_t freedBytes = 0;
+    bool accessDenied = false;
+    bool hadWindowsOld = false;
+
+    // 1. Papelera de reciclaje de la unidad elegida.
+    if (onProgress) onProgress(baseProg + spanProg * 0.15f, L"Vaciando Papelera de " + root + L"...");
+    SHEmptyRecycleBinW(nullptr, root.c_str(), SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND);
+
+    if (isSystemDrive) {
+        // 2. Windows.old (instalación anterior de Windows), si existe.
+        const fs::path windowsOld = fs::path(root) / L"Windows.old";
+        std::error_code existsEc;
+        if (fs::exists(windowsOld, existsEc)) {
+            hadWindowsOld = true;
+            if (onProgress) onProgress(baseProg + spanProg * 0.35f, L"Eliminando Windows.old (puede tardar)...");
+            freedBytes += RemoveDirectoryTree(windowsOld, /*allowTakeOwnership=*/true, accessDenied);
+        }
+
+        // 3. Temporales del sistema y del usuario, caché de Windows Update y Prefetch.
+        if (onProgress) onProgress(baseProg + spanProg * 0.65f, L"Limpiando temporales y caché de actualizaciones...");
+        freedBytes += RemoveDirectoryTree(fs::path(root) / L"Windows\\Temp", false, accessDenied);
+        freedBytes += RemoveDirectoryTree(fs::path(root) / L"Windows\\SoftwareDistribution\\Download", false, accessDenied);
+        freedBytes += RemoveDirectoryTree(fs::path(root) / L"Windows\\Prefetch", false, accessDenied);
+        const std::wstring userTemp = GetUserTempDir();
+        if (!userTemp.empty()) {
+            freedBytes += RemoveDirectoryTree(userTemp, false, accessDenied);
+        }
+    }
+
+    if (onProgress) {
+        onProgress(baseProg + spanProg, L"Limpieza de disco finalizada.");
+    }
+
+    std::wstring msg = L"Unidad " + root + L": " + FormatBytesMB(freedBytes) + L" liberados";
+    if (isSystemDrive && hadWindowsOld) {
+        msg += L" (incluye Windows.old)";
+    }
+    if (accessDenied) {
+        msg += L"; algunos archivos en uso no se pudieron eliminar";
+    }
+    msg += L".";
+    return {true, msg};
+}
+
+
 } // namespace
+
+std::vector<wchar_t> GetFixedDriveLetters() {
+    std::vector<wchar_t> out;
+    const DWORD mask = GetLogicalDrives();
+    for (int i = 0; i < 26; ++i) {
+        if (!(mask & (1u << i))) continue;
+        const wchar_t letter = static_cast<wchar_t>(L'A' + i);
+        const std::wstring root = std::wstring(1, letter) + L":\\";
+        if (GetDriveTypeW(root.c_str()) == DRIVE_FIXED) {
+            out.push_back(letter);
+        }
+    }
+    if (out.empty()) {
+        out.push_back(L'C');
+    }
+    return out;
+}
+
+bool EnableShutdownPrivilege() {
+    return EnablePrivilege(SE_SHUTDOWN_NAME);
+}
 
 MemoryStats GetMemoryStats() {
     MEMORYSTATUSEX ms{};
@@ -920,6 +1268,8 @@ AutoOptimizeSettings LoadAutoSettings() {
         readInt(L"RamThresholdPercent", s.ramThresholdPercent, kMinRamThresholdPercent, kMaxRamThresholdPercent);
         readBool(L"AutoCleanIntervalEnabled", s.autoCleanIntervalEnabled);
         readInt(L"IntervalMinutes", s.intervalMinutes, kMinIntervalMinutes, kMaxIntervalMinutes);
+        readBool(L"ShowFpsOverlay", s.showFpsOverlay);
+        readBool(L"ShutdownProtectionEnabled", s.shutdownProtectionEnabled);
         RegCloseKey(hKey);
     }
 
@@ -942,6 +1292,8 @@ void SaveAutoSettings(const AutoOptimizeSettings& s) {
         writeDword(L"RamThresholdPercent", static_cast<DWORD>(s.ramThresholdPercent));
         writeDword(L"AutoCleanIntervalEnabled", s.autoCleanIntervalEnabled ? 1 : 0);
         writeDword(L"IntervalMinutes", static_cast<DWORD>(s.intervalMinutes));
+        writeDword(L"ShowFpsOverlay", s.showFpsOverlay ? 1 : 0);
+        writeDword(L"ShutdownProtectionEnabled", s.shutdownProtectionEnabled ? 1 : 0);
         RegCloseKey(hKey);
     }
 }
@@ -954,6 +1306,7 @@ bool SetStartWithWindows(bool enabled) {
 OptimizeResult RunOptimizeTask(
     OptimizeTask task,
     bool dryRun,
+    wchar_t driveLetter,
     const ProgressCallback& onProgress) {
 
     switch (task) {
@@ -967,6 +1320,10 @@ OptimizeResult RunOptimizeTask(
             return ExecuteCleanEventLogs(dryRun, onProgress, 0.0f, 1.0f);
         case OptimizeTask::OptimizeExplorer:
             return ExecuteOptimizeExplorer(dryRun, onProgress, 0.0f, 1.0f);
+        case OptimizeTask::CloseApps:
+            return ExecuteCloseApps(dryRun, onProgress, 0.0f, 1.0f);
+        case OptimizeTask::DiskCleanup:
+            return ExecuteDiskCleanup(driveLetter, dryRun, onProgress, 0.0f, 1.0f);
         case OptimizeTask::OptimizeAll: {
             const OptimizeResult r1 = ExecuteFreeRam(dryRun, onProgress, 0.00f, 0.20f);
             const OptimizeResult r2 = ExecuteCleanTempFiles(dryRun, onProgress, 0.20f, 0.20f);

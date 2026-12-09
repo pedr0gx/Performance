@@ -22,7 +22,7 @@ if errorlevel 1 goto :fail
 echo Compilando SystemOfPerformance.exe...
 cl /nologo /std:c++20 /O2 /W4 /EHsc /utf-8 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN ^
     /Fo:build\ /Fe:build\SystemOfPerformance.exe ^
-    src\main.cpp src\MainWindow.cpp src\SystemOptimizer.cpp build\resource.res ^
+    src\main.cpp src\MainWindow.cpp src\SystemOptimizer.cpp src\FpsMonitor.cpp build\resource.res ^
     /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /MANIFESTUAC:NO /MANIFESTINPUT:resources\app.manifest ^
     user32.lib gdi32.lib shell32.lib ole32.lib windowscodecs.lib dwmapi.lib d2d1.lib dwrite.lib advapi32.lib psapi.lib secur32.lib uxtheme.lib shcore.lib taskschd.lib oleaut32.lib >> "%LOG%" 2>&1
 set "BUILD_RC=%errorlevel%"

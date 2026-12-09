@@ -1,4 +1,6 @@
 #include "MainWindow.h"
+
+#include "FpsMonitor.h"
 #include "../resources/resource.h"
 
 #include <dwmapi.h>
@@ -16,6 +18,8 @@ namespace {
 constexpr wchar_t kWindowClassName[] = L"SystemOfPerformanceGlassWindowClass";
 constexpr UINT_PTR kAnimTimerId = 1;
 constexpr UINT_PTR kStatsTimerId = 2;
+constexpr UINT_PTR kFpsTimerId = 3;
+constexpr UINT_PTR kFpsIntervalMs = 400;
 constexpr UINT kAnimIntervalMs = 15;
 constexpr UINT kStatsIntervalMs = 2000;
 
@@ -32,7 +36,7 @@ constexpr UINT ID_TRAY_EXIT = 4004;
 constexpr wchar_t kShowWindowMessageName[] = L"SystemOfPerformance_ShowWindow";
 
 constexpr float kLogicalWidth = 584.0f;
-constexpr float kLogicalHeight = 556.0f;
+constexpr float kLogicalHeight = 764.0f;
 
 constexpr std::array<int, 12> kIntervalSteps = {1, 2, 3, 5, 10, 15, 20, 30, 45, 60, 90, 120};
 
@@ -197,6 +201,23 @@ MainWindow::MainWindow(bool dryRun)
     m_settings = LoadAutoSettings();
     m_lastIntervalCleanTick = GetTickCount64();
     m_taskbarCreatedMsg = RegisterWindowMessageW(L"TaskbarCreated");
+
+    if (m_settings.showFpsOverlay) {
+        fps::Start();
+    }
+
+    m_availableDrives = GetFixedDriveLetters();
+    {
+        wchar_t winDir[MAX_PATH]{};
+        if (GetWindowsDirectoryW(winDir, static_cast<UINT>(std::size(winDir))) != 0) {
+            for (size_t i = 0; i < m_availableDrives.size(); ++i) {
+                if (towupper(m_availableDrives[i]) == towupper(winDir[0])) {
+                    m_selectedDriveIndex = static_cast<int>(i);
+                    break;
+                }
+            }
+        }
+    }
 
     // Migra el valor Run antiguo a la tarea programada (admin) y refresca la ruta del exe.
     if (m_settings.startWithWindows && !m_dryRun) {
@@ -634,6 +655,15 @@ bool MainWindow::Create() {
     UpdateLayout();
     AddTrayIcon();
     SetTimer(m_hwnd, kStatsTimerId, kStatsIntervalMs, nullptr);
+    if (m_settings.showFpsOverlay) {
+        CreateFpsOverlayWindowIfNeeded();
+        UpdateFpsOverlay();
+        SetTimer(m_hwnd, kFpsTimerId, kFpsIntervalMs, nullptr);
+    }
+    if (m_settings.shutdownProtectionEnabled) {
+        m_shutdownBlockReasonSet =
+            ShutdownBlockReasonCreate(m_hwnd, L"Protección de apagado activada en System Of Performance.") != FALSE;
+    }
 
     return true;
 }
@@ -683,6 +713,17 @@ void MainWindow::UpdateLayout() {
     m_optimizeAllRect = D2D1::RectF(padX, extraTop, padX + cardW, extraTop + extraH);
     m_paypalRect = D2D1::RectF(padX + cardW + gap, extraTop, padX + cardW * 2.0f + gap, extraTop + extraH);
 
+    const float extraTop2 = extraTop + extraH + gap;
+    m_closeAppsRect = D2D1::RectF(padX, extraTop2, padX + cardW * 2.0f + gap, extraTop2 + extraH);
+
+    // Control del equipo: Apagar, Reiniciar, Cambiar de usuario y Protección de apagado.
+    const float powerTop = extraTop2 + extraH + gap;
+    const float powerTop2 = powerTop + extraH + gap;
+    m_shutdownRect = D2D1::RectF(padX, powerTop, padX + cardW, powerTop + extraH);
+    m_restartRect = D2D1::RectF(padX + cardW + gap, powerTop, padX + cardW * 2.0f + gap, powerTop + extraH);
+    m_switchUserRect = D2D1::RectF(padX, powerTop2, padX + cardW, powerTop2 + extraH);
+    m_shutdownProtectionRect = D2D1::RectF(padX + cardW + gap, powerTop2, padX + cardW * 2.0f + gap, powerTop2 + extraH);
+
     const float footerTop = h - 86.0f;
     m_settingsRect = D2D1::RectF(padX, footerTop + 5.0f, padX + 188.0f, footerTop + 37.0f);
     m_exitRect = D2D1::RectF(w - padX - 104.0f, footerTop + 5.0f, w - padX, footerTop + 37.0f);
@@ -709,6 +750,15 @@ void MainWindow::UpdateLayout() {
     m_intervalPlusRect = D2D1::RectF(m_toggleIntervalRect.left - 14.0f - stepW, rowTop(3) + (rowH - stepH) * 0.5f, m_toggleIntervalRect.left - 14.0f, rowTop(3) + (rowH + stepH) * 0.5f);
     m_intervalMinusRect = D2D1::RectF(m_intervalPlusRect.left - 62.0f - stepW, rowTop(3) + (rowH - stepH) * 0.5f, m_intervalPlusRect.left - 62.0f, rowTop(3) + (rowH + stepH) * 0.5f);
 
+    // Row 4: Liberar espacio en disco (selector de unidad + botón "Limpiar")
+    const float cleanupW = 78.0f;
+    m_diskCleanupRect = D2D1::RectF(rowR - 18.0f - cleanupW, rowTop(4) + (rowH - stepH) * 0.5f, rowR - 18.0f, rowTop(4) + (rowH + stepH) * 0.5f);
+    m_diskDrivePlusRect = D2D1::RectF(m_diskCleanupRect.left - 14.0f - stepW, rowTop(4) + (rowH - stepH) * 0.5f, m_diskCleanupRect.left - 14.0f, rowTop(4) + (rowH + stepH) * 0.5f);
+    m_diskDriveMinusRect = D2D1::RectF(m_diskDrivePlusRect.left - 46.0f - stepW, rowTop(4) + (rowH - stepH) * 0.5f, m_diskDrivePlusRect.left - 46.0f, rowTop(4) + (rowH + stepH) * 0.5f);
+
+    // Row 5: Mostrar FPS en pantalla
+    m_toggleFpsRect = D2D1::RectF(rowR - 18.0f - toggleW, rowTop(5) + (rowH - toggleH) * 0.5f, rowR - 18.0f, rowTop(5) + (rowH + toggleH) * 0.5f);
+
     m_settingsBackRect = D2D1::RectF((w - 200.0f) * 0.5f, h - 92.0f, (w + 200.0f) * 0.5f, h - 54.0f);
 }
 
@@ -730,6 +780,10 @@ MainWindow::HitTarget MainWindow::HitTestDip(float xDip, float yDip) const {
         if (PointInRect(m_toggleIntervalRect, xDip, yDip)) return HitTarget::ToggleInterval;
         if (PointInRect(m_intervalMinusRect, xDip, yDip)) return HitTarget::IntervalMinus;
         if (PointInRect(m_intervalPlusRect, xDip, yDip)) return HitTarget::IntervalPlus;
+        if (PointInRect(m_diskDriveMinusRect, xDip, yDip)) return HitTarget::DiskDriveMinus;
+        if (PointInRect(m_diskDrivePlusRect, xDip, yDip)) return HitTarget::DiskDrivePlus;
+        if (PointInRect(m_diskCleanupRect, xDip, yDip)) return HitTarget::DiskCleanupButton;
+        if (PointInRect(m_toggleFpsRect, xDip, yDip)) return HitTarget::ToggleShowFps;
         if (PointInRect(m_settingsBackRect, xDip, yDip)) return HitTarget::SettingsBackButton;
         return HitTarget::DragArea;
     }
@@ -742,6 +796,11 @@ MainWindow::HitTarget MainWindow::HitTestDip(float xDip, float yDip) const {
 
     if (PointInRect(m_optimizeAllRect, xDip, yDip)) return HitTarget::OptimizeAllButton;
     if (PointInRect(m_paypalRect, xDip, yDip)) return HitTarget::PaypalButton;
+    if (PointInRect(m_closeAppsRect, xDip, yDip)) return HitTarget::CloseAppsButton;
+    if (PointInRect(m_shutdownRect, xDip, yDip)) return HitTarget::ShutdownButton;
+    if (PointInRect(m_restartRect, xDip, yDip)) return HitTarget::RestartButton;
+    if (PointInRect(m_switchUserRect, xDip, yDip)) return HitTarget::SwitchUserButton;
+    if (PointInRect(m_shutdownProtectionRect, xDip, yDip)) return HitTarget::ToggleShutdownProtection;
     if (PointInRect(m_settingsRect, xDip, yDip)) return HitTarget::SettingsButton;
     if (PointInRect(m_exitRect, xDip, yDip)) return HitTarget::ExitButton;
 
@@ -773,6 +832,31 @@ void MainWindow::OnAnimTimer() {
     const bool ppHov = (!m_settingsOpen && m_hovered == HitTarget::PaypalButton);
     changed |= StepValue(m_paypalHoverAnim, ppHov ? 1.0f : 0.0f, 0.25f);
     changed |= StepValue(m_paypalPressAnim, (ppHov && m_pressed == HitTarget::PaypalButton) ? 1.0f : 0.0f, 0.35f);
+
+    const bool caHov = (!m_settingsOpen && m_hovered == HitTarget::CloseAppsButton);
+    changed |= StepValue(m_closeAppsHoverAnim, caHov ? 1.0f : 0.0f, 0.25f);
+    changed |= StepValue(m_closeAppsPressAnim, (caHov && m_pressed == HitTarget::CloseAppsButton) ? 1.0f : 0.0f, 0.35f);
+
+    const bool shHov = (!m_settingsOpen && m_hovered == HitTarget::ShutdownButton);
+    changed |= StepValue(m_shutdownHoverAnim, shHov ? 1.0f : 0.0f, 0.25f);
+    changed |= StepValue(m_shutdownPressAnim, (shHov && m_pressed == HitTarget::ShutdownButton) ? 1.0f : 0.0f, 0.35f);
+
+    const bool rsHov = (!m_settingsOpen && m_hovered == HitTarget::RestartButton);
+    changed |= StepValue(m_restartHoverAnim, rsHov ? 1.0f : 0.0f, 0.25f);
+    changed |= StepValue(m_restartPressAnim, (rsHov && m_pressed == HitTarget::RestartButton) ? 1.0f : 0.0f, 0.35f);
+
+    const bool suHov = (!m_settingsOpen && m_hovered == HitTarget::SwitchUserButton);
+    changed |= StepValue(m_switchUserHoverAnim, suHov ? 1.0f : 0.0f, 0.25f);
+    changed |= StepValue(m_switchUserPressAnim, (suHov && m_pressed == HitTarget::SwitchUserButton) ? 1.0f : 0.0f, 0.35f);
+
+    const bool spHov = (!m_settingsOpen && m_hovered == HitTarget::ToggleShutdownProtection);
+    changed |= StepValue(m_shutdownProtectionHoverAnim, spHov ? 1.0f : 0.0f, 0.25f);
+    changed |= StepValue(m_shutdownProtectionPressAnim, (spHov && m_pressed == HitTarget::ToggleShutdownProtection) ? 1.0f : 0.0f, 0.35f);
+
+    if (m_toastTargetAlpha > 0.5f && GetTickCount64() >= m_toastHideAtMs) {
+        m_toastTargetAlpha = 0.0f;
+    }
+    changed |= StepValue(m_toastAlpha, m_toastTargetAlpha, 0.16f);
 
     changed |= StepValue(m_minHoverAnim, m_hovered == HitTarget::MinimizeButton ? 1.0f : 0.0f, 0.28f);
     changed |= StepValue(m_closeHoverAnim, m_hovered == HitTarget::CloseButton ? 1.0f : 0.0f, 0.28f);
@@ -1010,6 +1094,42 @@ void MainWindow::OnLButtonUp(int xPx, int yPx) {
             break;
         }
 
+        case HitTarget::DiskDriveMinus:
+            if (!m_availableDrives.empty()) {
+                const int n = static_cast<int>(m_availableDrives.size());
+                m_selectedDriveIndex = (m_selectedDriveIndex + n - 1) % n;
+                InvalidateRect(m_hwnd, nullptr, FALSE);
+            }
+            break;
+
+        case HitTarget::DiskDrivePlus:
+            if (!m_availableDrives.empty()) {
+                const int n = static_cast<int>(m_availableDrives.size());
+                m_selectedDriveIndex = (m_selectedDriveIndex + 1) % n;
+                InvalidateRect(m_hwnd, nullptr, FALSE);
+            }
+            break;
+
+        case HitTarget::DiskCleanupButton:
+            StartTask(OptimizeTask::DiskCleanup);
+            break;
+
+        case HitTarget::ToggleShowFps:
+            m_settings.showFpsOverlay = !m_settings.showFpsOverlay;
+            PersistSettings();
+            if (m_settings.showFpsOverlay) {
+                fps::Start();
+                CreateFpsOverlayWindowIfNeeded();
+                UpdateFpsOverlay();
+                SetTimer(m_hwnd, kFpsTimerId, kFpsIntervalMs, nullptr);
+            } else {
+                KillTimer(m_hwnd, kFpsTimerId);
+                DestroyFpsOverlayWindow();
+                fps::Stop();
+            }
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            break;
+
         case HitTarget::Card0:
         case HitTarget::Card1:
         case HitTarget::Card2:
@@ -1028,6 +1148,27 @@ void MainWindow::OnLButtonUp(int xPx, int yPx) {
         case HitTarget::PaypalButton:
             m_focusedItem = 5;
             TriggerPaypalDonate();
+            break;
+
+        case HitTarget::CloseAppsButton:
+            StartTask(OptimizeTask::CloseApps);
+            break;
+
+        case HitTarget::ShutdownButton:
+            TriggerShutdown();
+            break;
+
+        case HitTarget::RestartButton:
+            TriggerRestart();
+            break;
+
+        case HitTarget::SwitchUserButton:
+            TriggerSwitchUser();
+            break;
+
+        case HitTarget::ToggleShutdownProtection:
+            SetShutdownProtection(!m_settings.shutdownProtectionEnabled);
+            InvalidateRect(m_hwnd, nullptr, FALSE);
             break;
 
         default:
@@ -1134,9 +1275,12 @@ void MainWindow::StartTask(OptimizeTask task) {
 
     HWND targetHwnd = m_hwnd;
     const bool dryRun = m_dryRun;
+    const wchar_t driveLetter = (!m_availableDrives.empty())
+        ? m_availableDrives[m_selectedDriveIndex]
+        : L'C';
 
-    m_workerThread = std::thread([this, targetHwnd, task, dryRun]() {
-        const OptimizeResult res = RunOptimizeTask(task, dryRun, [this, targetHwnd](float prog, const std::wstring& text) {
+    m_workerThread = std::thread([this, targetHwnd, task, dryRun, driveLetter]() {
+        const OptimizeResult res = RunOptimizeTask(task, dryRun, driveLetter, [this, targetHwnd](float prog, const std::wstring& text) {
             {
                 std::lock_guard<std::mutex> lock(m_stateMutex);
                 m_taskProgress = std::clamp(prog, 0.0f, 1.0f);
@@ -1179,6 +1323,89 @@ void MainWindow::TriggerPaypalDonate() {
         m_statusIsError = false;
     }
     InvalidateRect(m_hwnd, nullptr, FALSE);
+}
+
+void MainWindow::ShowToast(const std::wstring& message, bool isWarning) {
+    m_toastMessage = message;
+    m_toastIsWarning = isWarning;
+    m_toastTargetAlpha = 1.0f;
+    m_toastHideAtMs = GetTickCount64() + 4000;
+    StartAnimationTimer();
+    InvalidateRect(m_hwnd, nullptr, FALSE);
+}
+
+void MainWindow::TriggerShutdown() {
+    if (m_settings.shutdownProtectionEnabled) {
+        ShowToast(L"Debes desactivar la protección de apagado para poder apagar el equipo.", true);
+        return;
+    }
+
+    if (m_dryRun) {
+        ShowToast(L"Modo prueba: el equipo se apagaría ahora.", false);
+        return;
+    }
+
+    EnableShutdownPrivilege();
+    // Sin EWX_FORCE: Windows avisa a todas las apps (incluida esta) antes de
+    // apagar, igual que un apagado normal desde el menú Inicio.
+    if (!ExitWindowsEx(EWX_SHUTDOWN, SHTDN_REASON_MAJOR_OTHER | SHTDN_REASON_MINOR_OTHER | SHTDN_REASON_FLAG_PLANNED)) {
+        ShowToast(L"No se pudo apagar el equipo.", true);
+    }
+}
+
+void MainWindow::TriggerRestart() {
+    if (m_settings.shutdownProtectionEnabled) {
+        ShowToast(L"Debes desactivar la protección de apagado para poder reiniciar el equipo.", true);
+        return;
+    }
+
+    if (m_dryRun) {
+        ShowToast(L"Modo prueba: el equipo se reiniciaría ahora.", false);
+        return;
+    }
+
+    EnableShutdownPrivilege();
+    if (!ExitWindowsEx(EWX_REBOOT, SHTDN_REASON_MAJOR_OTHER | SHTDN_REASON_MINOR_OTHER | SHTDN_REASON_FLAG_PLANNED)) {
+        ShowToast(L"No se pudo reiniciar el equipo.", true);
+    }
+}
+
+void MainWindow::TriggerSwitchUser() {
+    if (m_dryRun) {
+        ShowToast(L"Modo prueba: se abriría la pantalla para cambiar de usuario.", false);
+        return;
+    }
+
+    // No hay una API pública dedicada a "cambiar de usuario": se usa el mismo
+    // mecanismo que el bloqueo de sesión (LockWorkStation). Si el cambio rápido
+    // de usuario está activado en Windows, desde esa pantalla aparece la opción
+    // de entrar con otra cuenta sin cerrar la sesión actual.
+    if (!LockWorkStation()) {
+        ShowToast(L"No se pudo cambiar de usuario.", true);
+    }
+}
+
+void MainWindow::SetShutdownProtection(bool enabled) {
+    m_settings.shutdownProtectionEnabled = enabled;
+    PersistSettings();
+
+    if (enabled) {
+        if (!m_shutdownBlockReasonSet) {
+            m_shutdownBlockReasonSet =
+                ShutdownBlockReasonCreate(m_hwnd, L"Protección de apagado activada en System Of Performance.") != FALSE;
+        }
+        std::lock_guard<std::mutex> lock(m_stateMutex);
+        m_statusMessage = L"Protección de apagado activada: no se podrá apagar ni reiniciar el equipo.";
+        m_statusIsError = false;
+    } else {
+        if (m_shutdownBlockReasonSet) {
+            ShutdownBlockReasonDestroy(m_hwnd);
+            m_shutdownBlockReasonSet = false;
+        }
+        std::lock_guard<std::mutex> lock(m_stateMutex);
+        m_statusMessage = L"Protección de apagado desactivada.";
+        m_statusIsError = false;
+    }
 }
 
 void MainWindow::DrawBackgroundAndBorder(float width, float height) {
@@ -1428,14 +1655,24 @@ void MainWindow::DrawMainGrid(float alpha) {
     }
 }
 
-void MainWindow::DrawExtraActionIcon(bool isPaypal, D2D1_RECT_F bounds, D2D1_COLOR_F color, float alpha) {
+void MainWindow::DrawExtraActionIcon(int iconKind, D2D1_RECT_F bounds, D2D1_COLOR_F color, float alpha) {
     const float cx = (bounds.left + bounds.right) * 0.5f;
     const float cy = (bounds.top + bounds.bottom) * 0.5f;
     const float r = std::min(bounds.right - bounds.left, bounds.bottom - bounds.top) * 0.34f;
 
     m_brush->SetColor(WithAlpha(color, alpha));
 
-    if (!isPaypal) {
+    if (iconKind == 2) {
+        // X: cierra programas abiertos
+        m_renderTarget->DrawLine(
+            D2D1::Point2F(cx - r * 0.75f, cy - r * 0.75f),
+            D2D1::Point2F(cx + r * 0.75f, cy + r * 0.75f),
+            m_brush.Get(), 2.2f);
+        m_renderTarget->DrawLine(
+            D2D1::Point2F(cx + r * 0.75f, cy - r * 0.75f),
+            D2D1::Point2F(cx - r * 0.75f, cy + r * 0.75f),
+            m_brush.Get(), 2.2f);
+    } else if (iconKind == 0) {
         Microsoft::WRL::ComPtr<ID2D1PathGeometry> bolt;
         if (SUCCEEDED(m_d2dFactory->CreatePathGeometry(bolt.GetAddressOf()))) {
             Microsoft::WRL::ComPtr<ID2D1GeometrySink> sink;
@@ -1451,7 +1688,7 @@ void MainWindow::DrawExtraActionIcon(bool isPaypal, D2D1_RECT_F bounds, D2D1_COL
                 m_renderTarget->DrawGeometry(bolt.Get(), m_brush.Get(), 1.8f);
             }
         }
-    } else {
+    } else if (iconKind == 1) {
         Microsoft::WRL::ComPtr<ID2D1PathGeometry> heart;
         if (SUCCEEDED(m_d2dFactory->CreatePathGeometry(heart.GetAddressOf()))) {
             Microsoft::WRL::ComPtr<ID2D1GeometrySink> sink;
@@ -1470,6 +1707,84 @@ void MainWindow::DrawExtraActionIcon(bool isPaypal, D2D1_RECT_F bounds, D2D1_COL
                 m_renderTarget->DrawGeometry(heart.Get(), m_brush.Get(), 1.8f);
             }
         }
+    } else if (iconKind == 3) {
+        // Apagar: símbolo de encendido (círculo + línea vertical).
+        m_renderTarget->DrawEllipse(
+            D2D1::Ellipse(D2D1::Point2F(cx, cy + r * 0.08f), r * 0.72f, r * 0.72f), m_brush.Get(), 1.9f);
+        m_renderTarget->DrawLine(
+            D2D1::Point2F(cx, cy - r * 0.98f), D2D1::Point2F(cx, cy - r * 0.02f), m_brush.Get(), 1.9f);
+    } else if (iconKind == 4) {
+        // Reiniciar: flecha circular (estilo "actualizar") con punta de flecha.
+        const float ar = r * 0.80f;
+        constexpr float kStartAngle = -2.4f;  // radianes
+        constexpr float kSweep = 4.8f;        // ~275°, sentido horario
+        const float endAngle = kStartAngle + kSweep;
+        const D2D1_POINT_2F startPt = D2D1::Point2F(cx + ar * std::cos(kStartAngle), cy + ar * std::sin(kStartAngle));
+        const D2D1_POINT_2F endPt = D2D1::Point2F(cx + ar * std::cos(endAngle), cy + ar * std::sin(endAngle));
+
+        Microsoft::WRL::ComPtr<ID2D1PathGeometry> arcGeo;
+        if (SUCCEEDED(m_d2dFactory->CreatePathGeometry(arcGeo.GetAddressOf()))) {
+            Microsoft::WRL::ComPtr<ID2D1GeometrySink> sink;
+            if (SUCCEEDED(arcGeo->Open(sink.GetAddressOf()))) {
+                sink->BeginFigure(startPt, D2D1_FIGURE_BEGIN_HOLLOW);
+                sink->AddArc(D2D1::ArcSegment(
+                    endPt, D2D1::SizeF(ar, ar), 0.0f,
+                    D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_LARGE));
+                sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                sink->Close();
+                m_renderTarget->DrawGeometry(arcGeo.Get(), m_brush.Get(), 1.9f);
+            }
+        }
+
+        // Punta de flecha, tangente al círculo en el extremo del arco.
+        const float tangent = endAngle - 1.5708f;
+        const D2D1_POINT_2F wing1 = D2D1::Point2F(
+            endPt.x - r * 0.34f * std::cos(tangent) + r * 0.20f * std::cos(endAngle),
+            endPt.y - r * 0.34f * std::sin(tangent) + r * 0.20f * std::sin(endAngle));
+        const D2D1_POINT_2F wing2 = D2D1::Point2F(
+            endPt.x + r * 0.34f * std::cos(tangent) + r * 0.20f * std::cos(endAngle),
+            endPt.y + r * 0.34f * std::sin(tangent) + r * 0.20f * std::sin(endAngle));
+        m_renderTarget->DrawLine(endPt, wing1, m_brush.Get(), 1.8f);
+        m_renderTarget->DrawLine(endPt, wing2, m_brush.Get(), 1.8f);
+    } else if (iconKind == 5) {
+        // Cambiar de usuario: silueta de persona simple.
+        m_renderTarget->FillEllipse(
+            D2D1::Ellipse(D2D1::Point2F(cx, cy - r * 0.42f), r * 0.36f, r * 0.36f), m_brush.Get());
+        Microsoft::WRL::ComPtr<ID2D1PathGeometry> shoulders;
+        if (SUCCEEDED(m_d2dFactory->CreatePathGeometry(shoulders.GetAddressOf()))) {
+            Microsoft::WRL::ComPtr<ID2D1GeometrySink> sink;
+            if (SUCCEEDED(shoulders->Open(sink.GetAddressOf()))) {
+                sink->BeginFigure(D2D1::Point2F(cx - r * 0.82f, cy + r * 0.95f), D2D1_FIGURE_BEGIN_HOLLOW);
+                sink->AddBezier(D2D1::BezierSegment(
+                    D2D1::Point2F(cx - r * 0.82f, cy + r * 0.18f),
+                    D2D1::Point2F(cx - r * 0.46f, cy - r * 0.02f),
+                    D2D1::Point2F(cx, cy - r * 0.02f)));
+                sink->AddBezier(D2D1::BezierSegment(
+                    D2D1::Point2F(cx + r * 0.46f, cy - r * 0.02f),
+                    D2D1::Point2F(cx + r * 0.82f, cy + r * 0.18f),
+                    D2D1::Point2F(cx + r * 0.82f, cy + r * 0.95f)));
+                sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                sink->Close();
+                m_renderTarget->DrawGeometry(shoulders.Get(), m_brush.Get(), 1.8f);
+            }
+        }
+    } else if (iconKind == 6) {
+        // Protección de apagado: escudo (misma forma que el icono de "Limpiar AutoStart").
+        Microsoft::WRL::ComPtr<ID2D1PathGeometry> shield;
+        if (SUCCEEDED(m_d2dFactory->CreatePathGeometry(shield.GetAddressOf()))) {
+            Microsoft::WRL::ComPtr<ID2D1GeometrySink> sink;
+            if (SUCCEEDED(shield->Open(sink.GetAddressOf()))) {
+                sink->BeginFigure(D2D1::Point2F(cx, cy - r * 0.98f), D2D1_FIGURE_BEGIN_HOLLOW);
+                sink->AddLine(D2D1::Point2F(cx + r * 0.82f, cy - r * 0.62f));
+                sink->AddLine(D2D1::Point2F(cx + r * 0.70f, cy + r * 0.32f));
+                sink->AddLine(D2D1::Point2F(cx, cy + r * 0.98f));
+                sink->AddLine(D2D1::Point2F(cx - r * 0.70f, cy + r * 0.32f));
+                sink->AddLine(D2D1::Point2F(cx - r * 0.82f, cy - r * 0.62f));
+                sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                sink->Close();
+                m_renderTarget->DrawGeometry(shield.Get(), m_brush.Get(), 1.8f);
+            }
+        }
     }
 }
 
@@ -1481,7 +1796,7 @@ void MainWindow::DrawExtraActions(float alpha) {
                                float press,
                                bool focused,
                                D2D1_COLOR_F accent,
-                               bool isPaypal,
+                               int iconKind,
                                const wchar_t* title,
                                const wchar_t* subtitle,
                                const wchar_t* hotkey) {
@@ -1531,7 +1846,7 @@ void MainWindow::DrawExtraActions(float alpha) {
         m_brush->SetColor(WithAlpha(accent, (0.34f + 0.38f * hover) * alpha));
         m_renderTarget->DrawRoundedRectangle(iconRR, m_brush.Get(), 1.0f);
 
-        DrawExtraActionIcon(isPaypal, iconBox, accent, alpha);
+        DrawExtraActionIcon(iconKind, iconBox, accent, alpha);
 
         const D2D1_RECT_F keyRect = D2D1::RectF(r.right - 30.0f, r.top + 8.0f, r.right - 12.0f, r.top + 26.0f);
         const D2D1_ROUNDED_RECT keyRR = D2D1::RoundedRect(keyRect, 5.0f, 5.0f);
@@ -1563,7 +1878,7 @@ void MainWindow::DrawExtraActions(float alpha) {
         m_optAllPressAnim,
         m_focusedItem == 4,
         D2D1::ColorF(0.16f, 0.84f, 0.52f, 1.0f),
-        false,
+        0,
         L"Optimizar Todo",
         L"Ejecuta los 5 módulos",
         L"5");
@@ -1574,10 +1889,133 @@ void MainWindow::DrawExtraActions(float alpha) {
         m_paypalPressAnim,
         m_focusedItem == 5,
         D2D1::ColorF(0.08f, 0.54f, 0.96f, 1.0f),
-        true,
+        1,
         L"Donar por PayPal",
         L"Apoya con un monto",
         L"6");
+
+    drawCompactCard(
+        m_closeAppsRect,
+        m_closeAppsHoverAnim,
+        m_closeAppsPressAnim,
+        false,
+        D2D1::ColorF(0.92f, 0.36f, 0.36f, 1.0f),
+        2,
+        L"Cerrar programas abiertos",
+        L"Cierra todo menos apps nativas de Windows",
+        L"7");
+}
+
+void MainWindow::DrawPowerActions(float alpha) {
+    if (alpha <= 0.01f) return;
+
+    auto drawCard = [&](const D2D1_RECT_F& rect,
+                         float hover,
+                         float press,
+                         D2D1_COLOR_F accent,
+                         int iconKind,
+                         const wchar_t* title,
+                         const wchar_t* subtitle,
+                         bool dimmed) {
+        const float a = dimmed ? alpha * 0.45f : alpha;
+        const float effHover = dimmed ? 0.0f : hover;
+        const float effPress = dimmed ? 0.0f : press;
+
+        D2D1_RECT_F r = rect;
+        const float inset = effPress * 1.2f;
+        r.left += inset;
+        r.top += inset;
+        r.right -= inset;
+        r.bottom -= inset;
+
+        const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(r, 11.0f, 11.0f);
+
+        D2D1_COLOR_F fill = LerpColor(
+            D2D1::ColorF(1.0f, 1.0f, 1.0f, m_backdropEnabled ? 0.080f : 0.055f),
+            D2D1::ColorF(1.0f, 1.0f, 1.0f, m_backdropEnabled ? 0.165f : 0.125f),
+            effHover);
+        if (effPress > 0.01f) {
+            fill = LerpColor(fill, WithAlpha(accent, 0.22f), effPress);
+        }
+        m_brush->SetColor(WithAlpha(fill, a));
+        m_renderTarget->FillRoundedRectangle(rr, m_brush.Get());
+
+        if (effHover > 0.01f) {
+            m_brush->SetColor(WithAlpha(accent, 0.10f * effHover * a));
+            m_renderTarget->FillRoundedRectangle(rr, m_brush.Get());
+        }
+
+        m_brush->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, (0.22f + 0.18f * effHover) * a));
+        m_renderTarget->DrawLine(
+            D2D1::Point2F(r.left + 10.0f, r.top + 1.0f),
+            D2D1::Point2F(r.right - 10.0f, r.top + 1.0f),
+            m_brush.Get(),
+            1.1f);
+
+        const D2D1_COLOR_F borderColor = LerpColor(
+            D2D1::ColorF(1.0f, 1.0f, 1.0f, m_backdropEnabled ? 0.22f : 0.14f),
+            WithAlpha(accent, 0.90f),
+            effHover);
+        m_brush->SetColor(WithAlpha(borderColor, a));
+        m_renderTarget->DrawRoundedRectangle(rr, m_brush.Get(), effHover > 0.2f ? 1.5f : 1.0f);
+
+        const D2D1_RECT_F iconBox = D2D1::RectF(r.left + 12.0f, r.top + 10.0f, r.left + 46.0f, r.bottom - 10.0f);
+        const D2D1_ROUNDED_RECT iconRR = D2D1::RoundedRect(iconBox, 8.0f, 8.0f);
+        m_brush->SetColor(WithAlpha(accent, (0.15f + 0.12f * effHover) * a));
+        m_renderTarget->FillRoundedRectangle(iconRR, m_brush.Get());
+        m_brush->SetColor(WithAlpha(accent, (0.34f + 0.38f * effHover) * a));
+        m_renderTarget->DrawRoundedRectangle(iconRR, m_brush.Get(), 1.0f);
+
+        DrawExtraActionIcon(iconKind, iconBox, accent, a);
+
+        m_brush->SetColor(D2D1::ColorF(0.96f, 0.97f, 0.99f, a));
+        m_renderTarget->DrawTextW(
+            title,
+            static_cast<UINT32>(wcslen(title)),
+            m_cardTitleFormat.Get(),
+            D2D1::RectF(iconBox.right + 10.0f, r.top + 7.0f, r.right - 10.0f, r.top + 28.0f),
+            m_brush.Get());
+
+        m_brush->SetColor(D2D1::ColorF(0.70f, 0.76f, 0.86f, a));
+        m_renderTarget->DrawTextW(
+            subtitle,
+            static_cast<UINT32>(wcslen(subtitle)),
+            m_cardSubFormat.Get(),
+            D2D1::RectF(iconBox.right + 10.0f, r.top + 27.0f, r.right - 10.0f, r.bottom - 6.0f),
+            m_brush.Get());
+    };
+
+    const bool guardOn = m_settings.shutdownProtectionEnabled;
+
+    // Apagar y Reiniciar aparecen atenuados (pero siguen respondiendo al clic:
+    // avisan por qué están bloqueados) mientras la protección esté activada.
+    drawCard(
+        m_shutdownRect, m_shutdownHoverAnim, m_shutdownPressAnim,
+        D2D1::ColorF(0.95f, 0.35f, 0.35f, 1.0f), 3,
+        L"Apagar",
+        guardOn ? L"Bloqueado por la protección" : L"Apaga el equipo",
+        guardOn);
+
+    drawCard(
+        m_restartRect, m_restartHoverAnim, m_restartPressAnim,
+        D2D1::ColorF(0.96f, 0.62f, 0.14f, 1.0f), 4,
+        L"Reiniciar",
+        guardOn ? L"Bloqueado por la protección" : L"Reinicia el equipo",
+        guardOn);
+
+    drawCard(
+        m_switchUserRect, m_switchUserHoverAnim, m_switchUserPressAnim,
+        D2D1::ColorF(0.22f, 0.74f, 0.97f, 1.0f), 5,
+        L"Cambiar de usuario",
+        L"Bloquea y va a inicio de sesión",
+        false);
+
+    drawCard(
+        m_shutdownProtectionRect, m_shutdownProtectionHoverAnim, m_shutdownProtectionPressAnim,
+        guardOn ? D2D1::ColorF(0.18f, 0.82f, 0.62f, 1.0f) : D2D1::ColorF(0.55f, 0.60f, 0.70f, 1.0f), 6,
+        L"Protección de apagado",
+        guardOn ? L"Activada: no se puede apagar" : L"Desactivada",
+        false);
 }
 
 void MainWindow::DrawProgressAndStatus(float width, float height, float alpha) {
@@ -1795,6 +2233,31 @@ void MainWindow::DrawSettingsView(float width, float, float alpha) {
     DrawStepperButton(m_intervalPlusRect, L"+", m_hovered == HitTarget::IntervalPlus ? 1.0f : 0.0f, m_settings.autoCleanIntervalEnabled, alpha);
     DrawToggleSwitch(m_toggleIntervalRect, m_settings.autoCleanIntervalEnabled, m_hovered == HitTarget::ToggleInterval ? 1.0f : 0.0f, alpha);
 
+    // Row 4: Liberar espacio en disco
+    drawRowBg(4, L"Liberar espacio en disco", L"Papelera, temporales y Windows.old", m_diskDriveMinusRect.left - 10.0f);
+    const bool diskBusy = m_taskRunning.load();
+    DrawStepperButton(m_diskDriveMinusRect, L"-", m_hovered == HitTarget::DiskDriveMinus ? 1.0f : 0.0f, !diskBusy, alpha);
+    std::wstring driveText = L"?:";
+    if (!m_availableDrives.empty()) {
+        driveText = std::wstring(1, m_availableDrives[m_selectedDriveIndex]) + L":";
+    }
+    m_brush->SetColor(D2D1::ColorF(0.95f, 0.97f, 1.0f, diskBusy ? alpha * 0.45f : alpha));
+    m_renderTarget->DrawTextW(
+        driveText.c_str(), static_cast<UINT32>(driveText.size()), m_buttonFormat.Get(),
+        D2D1::RectF(m_diskDriveMinusRect.right, m_diskDriveMinusRect.top, m_diskDrivePlusRect.left, m_diskDrivePlusRect.bottom),
+        m_brush.Get());
+    DrawStepperButton(m_diskDrivePlusRect, L"+", m_hovered == HitTarget::DiskDrivePlus ? 1.0f : 0.0f, !diskBusy, alpha);
+    DrawStepperButton(m_diskCleanupRect, L"Limpiar", m_hovered == HitTarget::DiskCleanupButton ? 1.0f : 0.0f, !diskBusy, alpha);
+
+    // Row 5: Mostrar FPS en pantalla
+    {
+        const std::wstring fpsSub = m_settings.showFpsOverlay
+            ? fps::GetDiagnosticsText()
+            : L"Contador verde arriba a la izquierda";
+        drawRowBg(5, L"Mostrar FPS en pantalla", fpsSub.c_str(), m_toggleFpsRect.left - 12.0f);
+    }
+    DrawToggleSwitch(m_toggleFpsRect, m_settings.showFpsOverlay, m_hovered == HitTarget::ToggleShowFps ? 1.0f : 0.0f, alpha);
+
     // Back / Save button
     const D2D1_ROUNDED_RECT backRR = D2D1::RoundedRect(m_settingsBackRect, 9.0f, 9.0f);
     m_brush->SetColor(D2D1::ColorF(0.18f, 0.82f, 0.62f, (0.82f + 0.18f * m_settingsBackHoverAnim) * alpha));
@@ -1837,6 +2300,59 @@ void MainWindow::DrawCredits(float width, float height) {
     m_renderTarget->DrawTextW(credits.c_str(), static_cast<UINT32>(credits.size()), m_creditsFormat.Get(), textRect, m_brush.Get());
 }
 
+void MainWindow::DrawToast(float width) {
+    if (m_toastAlpha <= 0.01f || m_toastMessage.empty()) return;
+
+    const float toastW = width - 56.0f;
+    const float toastH = 58.0f;
+    const float toastLeft = (width - toastW) * 0.5f;
+    const float toastTop = 104.0f;
+    const D2D1_RECT_F rect = D2D1::RectF(toastLeft, toastTop, toastLeft + toastW, toastTop + toastH);
+    const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(rect, 12.0f, 12.0f);
+
+    const D2D1_COLOR_F accent = m_toastIsWarning
+        ? D2D1::ColorF(0.95f, 0.35f, 0.35f, 1.0f)
+        : D2D1::ColorF(0.18f, 0.82f, 0.62f, 1.0f);
+
+    m_brush->SetColor(D2D1::ColorF(0.08f, 0.09f, 0.13f, 0.92f * m_toastAlpha));
+    m_renderTarget->FillRoundedRectangle(rr, m_brush.Get());
+    m_brush->SetColor(WithAlpha(accent, 0.85f * m_toastAlpha));
+    m_renderTarget->DrawRoundedRectangle(rr, m_brush.Get(), 1.4f);
+
+    const D2D1_RECT_F stripe = D2D1::RectF(rect.left, rect.top + 6.0f, rect.left + 4.0f, rect.bottom - 6.0f);
+    m_brush->SetColor(WithAlpha(accent, m_toastAlpha));
+    m_renderTarget->FillRoundedRectangle(D2D1::RoundedRect(stripe, 2.0f, 2.0f), m_brush.Get());
+
+    // Icono: triángulo de aviso con "!" dentro.
+    const D2D1_RECT_F iconBox = D2D1::RectF(rect.left + 16.0f, rect.top + 9.0f, rect.left + 48.0f, rect.bottom - 9.0f);
+    const float cx = (iconBox.left + iconBox.right) * 0.5f;
+    const float cy = (iconBox.top + iconBox.bottom) * 0.5f;
+    const float tr = std::min(iconBox.right - iconBox.left, iconBox.bottom - iconBox.top) * 0.42f;
+    m_brush->SetColor(WithAlpha(accent, m_toastAlpha));
+    Microsoft::WRL::ComPtr<ID2D1PathGeometry> tri;
+    if (SUCCEEDED(m_d2dFactory->CreatePathGeometry(tri.GetAddressOf()))) {
+        Microsoft::WRL::ComPtr<ID2D1GeometrySink> sink;
+        if (SUCCEEDED(tri->Open(sink.GetAddressOf()))) {
+            sink->BeginFigure(D2D1::Point2F(cx, cy - tr), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink->AddLine(D2D1::Point2F(cx + tr * 0.95f, cy + tr * 0.80f));
+            sink->AddLine(D2D1::Point2F(cx - tr * 0.95f, cy + tr * 0.80f));
+            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink->Close();
+            m_renderTarget->DrawGeometry(tri.Get(), m_brush.Get(), 1.8f);
+        }
+    }
+    m_renderTarget->FillRectangle(D2D1::RectF(cx - 1.4f, cy - tr * 0.30f, cx + 1.4f, cy + tr * 0.15f), m_brush.Get());
+    m_renderTarget->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy + tr * 0.48f), 1.6f, 1.6f), m_brush.Get());
+
+    m_brush->SetColor(D2D1::ColorF(0.96f, 0.97f, 0.99f, m_toastAlpha));
+    m_renderTarget->DrawTextW(
+        m_toastMessage.c_str(),
+        static_cast<UINT32>(m_toastMessage.size()),
+        m_cardSubFormat.Get(),
+        D2D1::RectF(iconBox.right + 10.0f, rect.top + 6.0f, rect.right - 14.0f, rect.bottom - 6.0f),
+        m_brush.Get());
+}
+
 void MainWindow::Render() {
     if (!CreateDeviceResources()) return;
 
@@ -1848,10 +2364,12 @@ void MainWindow::Render() {
     const float mainAlpha = 1.0f - m_settingsAnim;
     DrawMainGrid(mainAlpha);
     DrawExtraActions(mainAlpha);
+    DrawPowerActions(mainAlpha);
     DrawProgressAndStatus(kLogicalWidth, kLogicalHeight, mainAlpha);
     DrawFooter(kLogicalWidth, kLogicalHeight, mainAlpha);
     DrawSettingsView(kLogicalWidth, kLogicalHeight, m_settingsAnim);
     DrawCredits(kLogicalWidth, kLogicalHeight);
+    DrawToast(kLogicalWidth);
 
     const HRESULT hr = m_renderTarget->EndDraw();
     if (hr == D2DERR_RECREATE_TARGET) {
@@ -1872,6 +2390,165 @@ LRESULT CALLBACK MainWindow::WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
 
     if (self) return self->HandleMessage(msg, wParam, lParam);
     return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+namespace {
+constexpr wchar_t kFpsOverlayClassName[] = L"SystemOfPerformance_FpsOverlay";
+
+// Color clave transparente: magenta puro. No se usa negro porque el contorno
+// del texto (ver abajo) se dibuja en negro, y si la clave fuera negra ese
+// contorno desaparecería junto con el fondo.
+constexpr COLORREF kOverlayColorKey = RGB(255, 0, 255);
+
+struct FpsOverlayData {
+    wchar_t text[32];
+    LONG fontPx;
+    LONG padPx;
+};
+
+HFONT CreateOverlayFont(LONG fontPx) {
+    return CreateFontW(
+        -fontPx, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+        DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+}
+
+LRESULT CALLBACK FpsOverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            HDC hdc = BeginPaint(hwnd, &ps);
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+
+            HBRUSH keyBrush = CreateSolidBrush(kOverlayColorKey);
+            FillRect(hdc, &rc, keyBrush);
+            DeleteObject(keyBrush);
+
+            const FpsOverlayData* data = reinterpret_cast<const FpsOverlayData*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+            if (data && data->text[0]) {
+                HFONT font = CreateOverlayFont(data->fontPx > 0 ? data->fontPx : 32);
+                HGDIOBJ oldFont = font ? SelectObject(hdc, font) : nullptr;
+                SetBkMode(hdc, TRANSPARENT);
+
+                RECT textRc = rc;
+                InflateRect(&textRc, -data->padPx, -data->padPx);
+
+                // Contorno negro alrededor del número para que se lea sobre cualquier
+                // color de fondo del juego, igual que hace el contador de FRAPS.
+                static const POINT kOutlineOffsets[] = {
+                    {-1, -1}, {0, -1}, {1, -1}, {-1, 0}, {1, 0}, {-1, 1}, {0, 1}, {1, 1}
+                };
+                SetTextColor(hdc, RGB(0, 0, 0));
+                for (const POINT& o : kOutlineOffsets) {
+                    RECT outlineRc = textRc;
+                    OffsetRect(&outlineRc, o.x, o.y);
+                    DrawTextW(hdc, data->text, -1, &outlineRc, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+                }
+
+                SetTextColor(hdc, RGB(60, 230, 110)); // verde bien visible
+                DrawTextW(hdc, data->text, -1, &textRc, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+
+                if (oldFont) SelectObject(hdc, oldFont);
+                if (font) DeleteObject(font);
+            }
+
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_NCHITTEST:
+            return HTTRANSPARENT; // nunca intercepta clics (clic-a-través)
+        default:
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+}
+} // namespace
+
+void MainWindow::CreateFpsOverlayWindowIfNeeded() {
+    if (m_fpsOverlayHwnd) return;
+
+    static bool classRegistered = false;
+    if (!classRegistered) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = FpsOverlayWndProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = kFpsOverlayClassName;
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        RegisterClassExW(&wc);
+        classRegistered = true;
+    }
+
+    // Tamaño inicial mínimo: UpdateFpsOverlay lo ajusta de inmediato al texto real
+    // antes de mostrarlo, como el recuadro ceñido al número que usa FRAPS.
+    m_fpsOverlayHwnd = CreateWindowExW(
+        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        kFpsOverlayClassName, L"", WS_POPUP,
+        16, 16, 10, 10, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+
+    if (m_fpsOverlayHwnd) {
+        SetLayeredWindowAttributes(m_fpsOverlayHwnd, kOverlayColorKey, 0, LWA_COLORKEY);
+    }
+}
+
+void MainWindow::DestroyFpsOverlayWindow() {
+    if (m_fpsOverlayHwnd) {
+        DestroyWindow(m_fpsOverlayHwnd);
+        m_fpsOverlayHwnd = nullptr;
+    }
+}
+
+void MainWindow::UpdateFpsOverlay() {
+    if (!m_settings.showFpsOverlay) return;
+    CreateFpsOverlayWindowIfNeeded();
+    if (!m_fpsOverlayHwnd) return;
+
+    const int value = fps::GetForegroundFps();
+
+    // Siempre visible mientras la opción esté activa (no se oculta ni parpadea);
+    // si de momento no hay datos de ningún proceso, muestra un marcador fijo.
+    static FpsOverlayData s_data{};
+    if (value >= 0) {
+        swprintf_s(s_data.text, L"%d FPS", value);
+    } else {
+        swprintf_s(s_data.text, L"-- FPS");
+    }
+    s_data.fontPx = MulDiv(34, static_cast<int>(m_dpi), 96);
+    s_data.padPx = MulDiv(6, static_cast<int>(m_dpi), 96);
+
+    // Mide el texto con la fuente actual para que la ventana quede ceñida al
+    // número exacto (sin recuadro visible alrededor), al estilo FRAPS.
+    HDC screenDc = GetDC(nullptr);
+    HFONT measureFont = CreateOverlayFont(s_data.fontPx);
+    HGDIOBJ oldFont = measureFont ? SelectObject(screenDc, measureFont) : nullptr;
+    RECT measureRc{};
+    DrawTextW(screenDc, s_data.text, -1, &measureRc, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT);
+    if (oldFont) SelectObject(screenDc, oldFont);
+    if (measureFont) DeleteObject(measureFont);
+    ReleaseDC(nullptr, screenDc);
+
+    const int textW = measureRc.right - measureRc.left;
+    const int textH = measureRc.bottom - measureRc.top;
+    const int w = textW + static_cast<int>(s_data.padPx) * 2 + 2; // +2 por el contorno de 1px
+    const int h = textH + static_cast<int>(s_data.padPx) * 2 + 2;
+
+    SetWindowLongPtrW(m_fpsOverlayHwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&s_data));
+
+    // Se posiciona en la esquina superior izquierda del monitor donde está la
+    // ventana en primer plano (para que siga al juego si usas varias pantallas).
+    const HWND fg = GetForegroundWindow();
+    HMONITOR monitor = MonitorFromWindow(fg ? fg : m_hwnd, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    int x = 16;
+    int y = 70;
+    if (GetMonitorInfoW(monitor, &mi)) {
+        x = mi.rcMonitor.left + MulDiv(16, static_cast<int>(m_dpi), 96);
+        y = mi.rcMonitor.top + MulDiv(70, static_cast<int>(m_dpi), 96); // un poco más abajo del borde superior
+    }
+
+    SetWindowPos(m_fpsOverlayHwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    InvalidateRect(m_fpsOverlayHwnd, nullptr, FALSE);
 }
 
 LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -1964,6 +2641,10 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 OnStatsTimer();
                 return 0;
             }
+            if (wParam == kFpsTimerId) {
+                UpdateFpsOverlay();
+                return 0;
+            }
             break;
 
         case WM_APP_PROGRESS:
@@ -1996,13 +2677,33 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             InvalidateRect(m_hwnd, nullptr, FALSE);
             return 0;
 
+        // Windows pregunta a todas las apps antes de apagar/reiniciar/cerrar sesión
+        // (salvo que el llamador use EWX_FORCE). Si la protección está activa, la
+        // rechazamos aquí para que el apagado no continúe.
+        case WM_QUERYENDSESSION:
+            if (m_settings.shutdownProtectionEnabled) {
+                if (!m_shutdownBlockReasonSet) {
+                    m_shutdownBlockReasonSet = ShutdownBlockReasonCreate(
+                        m_hwnd, L"Protección de apagado activada en System Of Performance.") != FALSE;
+                }
+                return FALSE;
+            }
+            return TRUE;
+
         case WM_CLOSE:
             DestroyWindow(m_hwnd);
             return 0;
 
         case WM_DESTROY:
+            if (m_shutdownBlockReasonSet) {
+                ShutdownBlockReasonDestroy(m_hwnd);
+                m_shutdownBlockReasonSet = false;
+            }
             RemoveTrayIcon();
             KillTimer(m_hwnd, kStatsTimerId);
+            KillTimer(m_hwnd, kFpsTimerId);
+            DestroyFpsOverlayWindow();
+            fps::Stop();
             if (m_animating) {
                 KillTimer(m_hwnd, kAnimTimerId);
                 m_animating = false;

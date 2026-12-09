@@ -11,6 +11,8 @@ add_executable(SystemOfPerformance WIN32
     src/MainWindow.h
     src/SystemOptimizer.cpp
     src/SystemOptimizer.h
+    src/FpsMonitor.cpp
+    src/FpsMonitor.h
     resources/resource.rc
     resources/app.manifest
 )

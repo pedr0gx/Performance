@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <vector>
 
 enum class OptimizeTask {
     FreeRam = 0,
@@ -10,7 +11,9 @@ enum class OptimizeTask {
     CleanAutoStart = 2,
     CleanEventLogs = 3,
     OptimizeExplorer = 4,
-    OptimizeAll = 5
+    OptimizeAll = 5,
+    CloseApps = 6,     // Botón aparte: NO forma parte de "Optimizar Todo" (cierra programas)
+    DiskCleanup = 7    // Botón aparte: limpia la unidad elegida (Papelera, temporales, Windows.old)
 };
 
 struct MemoryStats {
@@ -42,6 +45,8 @@ struct AutoOptimizeSettings {
     int ramThresholdPercent = 80;
     bool autoCleanIntervalEnabled = false;
     int intervalMinutes = 5;
+    bool showFpsOverlay = false; // Contador de FPS verde, arriba a la izquierda
+    bool shutdownProtectionEnabled = true; // Activada por defecto: mientras esté activa, no se puede apagar/reiniciar el equipo
 };
 
 using ProgressCallback = std::function<void(float progress, const std::wstring& statusText)>;
@@ -55,7 +60,17 @@ void SaveAutoSettings(const AutoOptimizeSettings& settings);
 // máximos que inicia el programa (minimizado) al iniciar sesión.
 bool SetStartWithWindows(bool enabled);
 
+// Letras de unidades fijas (disco local) disponibles en el equipo, p. ej. {'C','D'}.
+// Siempre devuelve al menos una entrada.
+std::vector<wchar_t> GetFixedDriveLetters();
+
+// Habilita el privilegio SE_SHUTDOWN_NAME en el token del proceso actual.
+// Hace falta antes de llamar a ExitWindowsEx para apagar/reiniciar, incluso
+// cuando el proceso ya se ejecuta como administrador.
+bool EnableShutdownPrivilege();
+
 OptimizeResult RunOptimizeTask(
     OptimizeTask task,
     bool dryRun,
+    wchar_t driveLetter,
     const ProgressCallback& onProgress);
